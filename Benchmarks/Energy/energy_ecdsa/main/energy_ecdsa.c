@@ -22,9 +22,11 @@
 #include <stdlib.h>
 #include <inttypes.h>
 #include <stdbool.h>
+#include <math.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/event_groups.h"
 
 #include "esp_err.h"
 #include "esp_timer.h"
@@ -32,6 +34,14 @@
 #include "esp_pm.h"
 #include "esp_system.h"
 #include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "esp_event.h"
+#include "esp_netif.h"
+#include "esp_wifi.h"
+#include "esp_http_server.h"
+#include "nvs_flash.h"
+#include "esp_spiffs.h"
+#include "esp_vfs.h"
 
 #include "driver/i2c.h"
 #include "driver/gpio.h"
@@ -51,9 +61,9 @@
 #include "mbedtls/sha256.h"      // hash da mensagem antes de assinar
 
 // ===== Parâmetros =====
-#define N_ITERS              1000
-#define WARMUP               100
-#define BENCH_START_DELAY_MS 60000  // Fase idle: janela para medir P_idle
+#define N_ITERS              30
+#define WARMUP               0
+#define BENCH_START_DELAY_MS 1000  // Fase idle: janela para medir P_idle
 
 // -----------------------------------------------------------------------
 // INA219: endereço I2C padrão (A0=GND, A1=GND) = 0x40
@@ -70,9 +80,18 @@
 #define BENCH_TASK_PRIO  (5)
 #define BENCH_TASK_CORE  (1)
 
+#define WIFI_SSID "WIFI"
+#define WIFI_PASS "WIFI_PASS"
+#define CSV_PATH "/spiffs/ecdsa_p521_energy.csv"
+#ifndef STATUS_LED_GPIO
+#define STATUS_LED_GPIO GPIO_NUM_2
+#endif
+
+static const char *TAG = "ENERGY_ECDSA";
+
 // ===== Curva =====
 // P-256 — mesma curva da versão ECDH; compatível com ECDSA
-#define ECDSA_GID  MBEDTLS_ECP_DP_SECP256R1   // <-- era ECDH_GID
+#define ECDSA_GID  MBEDTLS_ECP_DP_SECP521R1   // <-- era ECDH_GID
 
 // Tamanho do hash SHA-256 usado como mensagem a assinar
 #define HASH_LEN   32
@@ -89,8 +108,12 @@ static volatile phase_t g_phase = PHASE_IDLE;
 // ===== Acumulador de potência (mW) =====
 typedef struct {
     uint64_t idle_sum_mw;
+    uint64_t idle_sum_mv;
+    uint64_t idle_sum_ma;
     uint32_t idle_n;
     uint64_t bench_sum_mw;
+    uint64_t bench_sum_mv;
+    uint64_t bench_sum_ma;
     uint32_t bench_n;
 } energy_acc_t;
 
@@ -102,6 +125,142 @@ static volatile uint64_t g_bench_t1_us = 0;
 
 // Flag: INA disponível?
 static volatile bool g_ina_ok = false;
+
+static uint32_t g_iter_us[N_ITERS];
+static uint8_t g_iter_ok[N_ITERS];
+
+#define WIFI_CONNECTED_BIT BIT0
+static EventGroupHandle_t s_wifi_event_group;
+static char s_ip_str[16] = "0.0.0.0";
+
+static void wifi_event_handler(void *arg, esp_event_base_t event_base,
+                               int32_t event_id, void *event_data)
+{
+    if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
+        esp_wifi_connect();
+    } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
+        esp_wifi_connect();
+        ESP_LOGW(TAG, "Wi-Fi desconectado, reconectando...");
+    } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
+        const ip_event_got_ip_t *event = (const ip_event_got_ip_t *)event_data;
+        snprintf(s_ip_str, sizeof(s_ip_str), IPSTR, IP2STR(&event->ip_info.ip));
+        ESP_LOGI(TAG, "Wi-Fi conectado. IP: %s", s_ip_str);
+        xEventGroupSetBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
+    }
+}
+
+static void wifi_init_sta(void)
+{
+    s_wifi_event_group = xEventGroupCreate();
+    ESP_ERROR_CHECK(esp_netif_init());
+    ESP_ERROR_CHECK(esp_event_loop_create_default());
+    esp_netif_create_default_wifi_sta();
+
+    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+    ESP_ERROR_CHECK(esp_wifi_init(&cfg));
+    ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID,
+                                               wifi_event_handler, NULL));
+    ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP,
+                                               wifi_event_handler, NULL));
+
+    wifi_config_t wifi_config = {0};
+    strlcpy((char *)wifi_config.sta.ssid, WIFI_SSID,
+            sizeof(wifi_config.sta.ssid));
+    strlcpy((char *)wifi_config.sta.password, WIFI_PASS,
+            sizeof(wifi_config.sta.password));
+    wifi_config.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
+    ESP_ERROR_CHECK(esp_wifi_start());
+    xEventGroupWaitBits(s_wifi_event_group, WIFI_CONNECTED_BIT,
+                        pdFALSE, pdFALSE, portMAX_DELAY);
+}
+
+static esp_err_t csv_get_handler(httpd_req_t *req)
+{
+    FILE *f = fopen(CSV_PATH, "r");
+    if (!f) {
+        httpd_resp_send_404(req);
+        return ESP_FAIL;
+    }
+
+    httpd_resp_set_type(req, "text/csv");
+    httpd_resp_set_hdr(req, "Content-Disposition",
+                       "attachment; filename=\"ecdsa_p521_energy.csv\"");
+    char buf[512];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+        if (httpd_resp_send_chunk(req, buf, n) != ESP_OK) {
+            fclose(f);
+            httpd_resp_send_chunk(req, NULL, 0);
+            return ESP_FAIL;
+        }
+    }
+    fclose(f);
+    httpd_resp_send_chunk(req, NULL, 0);
+    return ESP_OK;
+}
+
+static httpd_handle_t start_file_server(void)
+{
+    httpd_config_t config = HTTPD_DEFAULT_CONFIG();
+    httpd_handle_t server = NULL;
+    if (httpd_start(&server, &config) != ESP_OK) {
+        ESP_LOGE(TAG, "Falha ao iniciar servidor HTTP");
+        return NULL;
+    }
+
+    httpd_uri_t csv_uri = {
+        .uri = "/ecdsa_p521_energy.csv",
+        .method = HTTP_GET,
+        .handler = csv_get_handler,
+        .user_ctx = NULL
+    };
+    ESP_ERROR_CHECK(httpd_register_uri_handler(server, &csv_uri));
+    ESP_LOGI(TAG, "CSV disponivel em http://%s%s", s_ip_str, csv_uri.uri);
+    return server;
+}
+
+static void init_spiffs(void)
+{
+    esp_vfs_spiffs_conf_t conf = {
+        .base_path = "/spiffs",
+        .partition_label = "spiffs",
+        .max_files = 4,
+        .format_if_mount_failed = true
+    };
+    ESP_ERROR_CHECK(esp_vfs_spiffs_register(&conf));
+}
+
+static esp_err_t write_energy_csv(double idle_power_mw,
+                                  double bus_voltage_mv,
+                                  double current_ma,
+                                  double bench_power_mw,
+                                  double net_power_mw)
+{
+    FILE *f = fopen(CSV_PATH, "w");
+    if (!f) {
+        ESP_LOGE(TAG, "Falha ao abrir CSV para escrita: %s", CSV_PATH);
+        return ESP_FAIL;
+    }
+
+    fprintf(f, "algorithm,iteration,input_index,ina_samples,avg_bus_voltage_mV,"
+               "avg_current_mA,idle_power_mW,bench_power_mW,net_power_mW,"
+               "iteration_us,iteration_energy_est_uJ,cycle_ok\n");
+    for (int i = 0; i < N_ITERS; i++) {
+        const double energy_uj = net_power_mw * g_iter_us[i] / 1000.0;
+        fprintf(f, "ECDSA-P521,%d,%d,%" PRIu32 ",%.3f,%.3f,%.3f,%.3f,%.3f,"
+                   "%" PRIu32 ",%.6f,%u\n",
+                i + 1, i, g_acc.bench_n, bus_voltage_mv, current_ma,
+                idle_power_mw, bench_power_mw, net_power_mw, g_iter_us[i],
+                energy_uj, (unsigned)g_iter_ok[i]);
+    }
+
+    fclose(f);
+    ESP_LOGI(TAG, "CSV gravado em %s", CSV_PATH);
+    return ESP_OK;
+}
 
 // ====== INA219 stream task (CPU0) ======
 static void ina_task(void *arg)
@@ -142,9 +301,13 @@ static void ina_task(void *arg)
             phase_t ph = g_phase;
             if (ph == PHASE_IDLE) {
                 g_acc.idle_sum_mw  += (uint64_t) mw;
+                g_acc.idle_sum_mv  += (uint64_t) mv;
+                g_acc.idle_sum_ma  += (uint64_t) ma;
                 g_acc.idle_n       += 1;
             } else if (ph == PHASE_BENCH) {
                 g_acc.bench_sum_mw += (uint64_t) mw;
+                g_acc.bench_sum_mv += (uint64_t) mv;
+                g_acc.bench_sum_ma += (uint64_t) ma;
                 g_acc.bench_n      += 1;
             }
             // PHASE_NEUTRAL → não acumula
@@ -202,7 +365,7 @@ static void make_seed(int iter, char side, unsigned char out[32])
 // Isso modela um ciclo completo sign+verify, equivalente em esforço
 // ao handshake ECDH da versão anterior.
 // ------------------------------------------------------------------
-static inline void ecdsa_iter(int iter)
+static inline int ecdsa_iter(int iter)
 {
     mbedtls_ecp_group       grp;
     mbedtls_mpi             d;          // chave privada
@@ -221,15 +384,18 @@ static inline void ecdsa_iter(int iter)
     unsigned char seed[32];
     make_seed(iter, 'S', seed);  // 'S' = signer
     const mbedtls_md_info_t *md = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
-    mbedtls_hmac_drbg_seed_buf(&drbg, md, seed, sizeof(seed));
+    int ret = mbedtls_hmac_drbg_seed_buf(&drbg, md, seed, sizeof(seed));
+    if (ret != 0) goto cleanup;
     mbedtls_hmac_drbg_set_reseed_interval(&drbg, 0x7fffffff);
 
     // Carrega a curva
-    mbedtls_ecp_group_load(&grp, ECDSA_GID);
+    ret = mbedtls_ecp_group_load(&grp, ECDSA_GID);
+    if (ret != 0) goto cleanup;
 
     // 1. Geração do par de chaves
-    (void) mbedtls_ecp_gen_keypair(&grp, &d, &Q,
-                                   mbedtls_hmac_drbg_random, &drbg);
+    ret = mbedtls_ecp_gen_keypair(&grp, &d, &Q,
+                                  mbedtls_hmac_drbg_random, &drbg);
+    if (ret != 0) goto cleanup;
 
     // 2. Mensagem sintética: hash SHA-256 de "iter || side"
     unsigned char hash[HASH_LEN];
@@ -248,41 +414,44 @@ static inline void ecdsa_iter(int iter)
 
         mbedtls_sha256_init(&sha);
 
-        mbedtls_sha256_starts(&sha, 0);
-
-        mbedtls_sha256_update(
-            &sha,
-            (const unsigned char *)msg_buf,
-            (size_t)msg_len
-        );
-
-        mbedtls_sha256_finish(&sha, hash);
-
+        ret = mbedtls_sha256_starts(&sha, 0);
+        if (ret == 0) {
+            ret = mbedtls_sha256_update(&sha,
+                                        (const unsigned char *)msg_buf,
+                                        (size_t)msg_len);
+        }
+        if (ret == 0) ret = mbedtls_sha256_finish(&sha, hash);
         mbedtls_sha256_free(&sha);
     }
+    if (ret != 0) goto cleanup;
 
     // 3. Assinatura ECDSA
     //    Usamos a interface de baixo nível (sign_det_ext ou sign_restartable)
     //    para compatibilidade ampla com versões do mbedTLS no ESP-IDF.
-    (void) mbedtls_ecdsa_sign(&grp, &r, &s, &d,
-                              hash, HASH_LEN,
-                              mbedtls_hmac_drbg_random, &drbg);
+    ret = mbedtls_ecdsa_sign(&grp, &r, &s, &d,
+                             hash, HASH_LEN,
+                             mbedtls_hmac_drbg_random, &drbg);
+    if (ret != 0) goto cleanup;
 
     // 4. Verificação ECDSA
-    (void) mbedtls_ecdsa_verify(&grp, hash, HASH_LEN, &Q, &r, &s);
+    ret = mbedtls_ecdsa_verify(&grp, hash, HASH_LEN, &Q, &r, &s);
 
     // Cleanup
+cleanup:
     mbedtls_hmac_drbg_free(&drbg);
     mbedtls_ecp_group_free(&grp);
     mbedtls_mpi_free(&d);
     mbedtls_ecp_point_free(&Q);
     mbedtls_mpi_free(&r);
     mbedtls_mpi_free(&s);
+    return ret;
 }
 
 // ====== Benchmark ECDSA (CPU1) ======
 static void bench_task(void *arg)
 {
+    bool csv_ready = false;
+
     if (g_guard.done) {
         for (;;) vTaskDelay(portMAX_DELAY);
     }
@@ -303,7 +472,7 @@ static void bench_task(void *arg)
     g_phase = PHASE_NEUTRAL;
 
     for (int i = 0; i < WARMUP; i++) {
-        ecdsa_iter(i);          // <-- era ecdh_iter
+        (void)ecdsa_iter(i);    // <-- era ecdh_iter
         if ((i % 25) == 0) vTaskDelay(0);
     }
 
@@ -312,7 +481,10 @@ static void bench_task(void *arg)
     g_phase       = PHASE_BENCH;
 
     for (int i = 0; i < N_ITERS; i++) {
-        ecdsa_iter(i);          // <-- era ecdh_iter
+        uint64_t iter_start_us = esp_timer_get_time();
+        int iter_ret = ecdsa_iter(i);
+        g_iter_us[i] = (uint32_t)(esp_timer_get_time() - iter_start_us);
+        g_iter_ok[i] = (iter_ret == 0);
         if ((i % 25) == 0) vTaskDelay(0);
     }
 
@@ -323,18 +495,24 @@ static void bench_task(void *arg)
     vTaskDelay(pdMS_TO_TICKS(20));
 
     // ---------- Fase neutra final: calcula e imprime ----------
-    if (!g_ina_ok || (g_acc.idle_n == 0 && g_acc.bench_n == 0)) {
+    double P_idle_mW = NAN;
+    double P_bench_mW = NAN;
+    double dP_mW = NAN;
+    double V_bench_mV = NAN;
+    double I_bench_mA = NAN;
+
+    if (g_ina_ok && g_acc.idle_n > 0 && g_acc.bench_n > 0) {
+        P_idle_mW = (double)g_acc.idle_sum_mw / (double)g_acc.idle_n;
+        P_bench_mW = (double)g_acc.bench_sum_mw / (double)g_acc.bench_n;
+        dP_mW = P_bench_mW - P_idle_mW;
+        V_bench_mV = (double)g_acc.bench_sum_mv / (double)g_acc.bench_n;
+        I_bench_mA = (double)g_acc.bench_sum_ma / (double)g_acc.bench_n;
+    }
+
+    if (!g_ina_ok || g_acc.bench_n == 0) {
         printf("ENERGY,NaN,NaN,NaN,NaN,NaN,NaN\n");
         fflush(stdout);
     } else {
-        uint64_t idle_sum_mw  = g_acc.idle_sum_mw;
-        uint32_t idle_n       = g_acc.idle_n;
-        uint64_t bench_sum_mw = g_acc.bench_sum_mw;
-        uint32_t bench_n      = g_acc.bench_n;
-
-        double P_idle_mW  = (idle_n  ? (double) idle_sum_mw  / (double) idle_n  : 0.0);
-        double P_bench_mW = (bench_n ? (double) bench_sum_mw / (double) bench_n : 0.0);
-        double dP_mW      = P_bench_mW - P_idle_mW;
         double dt_ms      = (double)(g_bench_t1_us - g_bench_t0_us) / 1000.0;
 
         double E_total_uJ = dP_mW * dt_ms;
@@ -347,10 +525,22 @@ static void bench_task(void *arg)
         fflush(stdout);
     }
 
+    if (write_energy_csv(P_idle_mW, V_bench_mV, I_bench_mA,
+                         P_bench_mW, dP_mW) == ESP_OK) {
+        csv_ready = true;
+    }
+
 #if CONFIG_PM_ENABLE
     if (lock_ls)  { esp_pm_lock_release(lock_ls);  esp_pm_lock_delete(lock_ls);  }
     if (lock_cpu) { esp_pm_lock_release(lock_cpu); esp_pm_lock_delete(lock_cpu); }
 #endif
+
+    if (csv_ready) {
+        wifi_init_sta();
+        if (start_file_server() != NULL) {
+            gpio_set_level(STATUS_LED_GPIO, 1);
+        }
+    }
 
     g_guard.done = true;
     for (;;) vTaskDelay(pdMS_TO_TICKS(1000));
@@ -359,6 +549,19 @@ static void bench_task(void *arg)
 // ====== app_main ======
 void app_main(void)
 {
+    gpio_reset_pin(STATUS_LED_GPIO);
+    ESP_ERROR_CHECK(gpio_set_direction(STATUS_LED_GPIO, GPIO_MODE_OUTPUT));
+    ESP_ERROR_CHECK(gpio_set_level(STATUS_LED_GPIO, 0));
+
+    esp_err_t ret = nvs_flash_init();
+    if (ret == ESP_ERR_NVS_NO_FREE_PAGES ||
+        ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        ESP_ERROR_CHECK(nvs_flash_erase());
+        ret = nvs_flash_init();
+    }
+    ESP_ERROR_CHECK(ret);
+    init_spiffs();
+
     guard_init_on_boot();
 
     xTaskCreatePinnedToCore(ina_task,

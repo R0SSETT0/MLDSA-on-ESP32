@@ -18,4 +18,4 @@ idf_component_register(
         "src/fips202"
 )
 
-target_compile_definitions(__idf_mldsa PRIVATE MLD_CONFIG_PARAMETER_SET=44)
+target_compile_definitions(__idf_mldsa PRIVATE MLD_CONFIG_PARAMETER_SET=87)

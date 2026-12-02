@@ -590,9 +590,9 @@ CMAKE_VERBOSE_MAKEFILE-ADVANCED:INTERNAL=1
 //Test C_COMPILER_SUPPORTS_WFORMAT_SIGNEDNESS
 C_COMPILER_SUPPORTS_WFORMAT_SIGNEDNESS:INTERNAL=1
 //Details about finding Git
-FIND_PACKAGE_MESSAGE_DETAILS_Git:INTERNAL=[/usr/bin/git][v2.54.0()]
+FIND_PACKAGE_MESSAGE_DETAILS_Git:INTERNAL=[/usr/bin/git][v2.56.0()]
 //Details about finding Python3
-FIND_PACKAGE_MESSAGE_DETAILS_Python3:INTERNAL=[/home/r0ssett0/.espressif/tools/python/v5.3.5/venv/bin/python][cfound components: Interpreter ][v3.14.5()]
+FIND_PACKAGE_MESSAGE_DETAILS_Python3:INTERNAL=[/home/r0ssett0/.espressif/tools/python/v5.3.5/venv/bin/python][cfound components: Interpreter ][v3.14.8()]
 //Details about finding Threads
 FIND_PACKAGE_MESSAGE_DETAILS_Threads:INTERNAL=[TRUE][v()]
 //ADVANCED property for variable: GIT_EXECUTABLE
@@ -605,7 +605,7 @@ _Python3_Compiler_REASON_FAILURE:INTERNAL=
 _Python3_Development_REASON_FAILURE:INTERNAL=
 _Python3_EXECUTABLE:INTERNAL=/home/r0ssett0/.espressif/tools/python/v5.3.5/venv/bin/python
 //Python3 Properties
-_Python3_INTERPRETER_PROPERTIES:INTERNAL=Python;3;14;5;32;64;;;abi3;/usr/lib/python3.14;/home/r0ssett0/.espressif/tools/python/v5.3.5/venv/lib/python3.14;/home/r0ssett0/.espressif/tools/python/v5.3.5/venv/lib/python3.14/site-packages;/home/r0ssett0/.espressif/tools/python/v5.3.5/venv/lib/python3.14/site-packages
+_Python3_INTERPRETER_PROPERTIES:INTERNAL=Python;3;14;8;32;64;;;abi3;/usr/lib/python3.14;/home/r0ssett0/.espressif/tools/python/v5.3.5/venv/lib/python3.14;/home/r0ssett0/.espressif/tools/python/v5.3.5/venv/lib/python3.14/site-packages;/home/r0ssett0/.espressif/tools/python/v5.3.5/venv/lib/python3.14/site-packages
 _Python3_INTERPRETER_SIGNATURE:INTERNAL=6573d28659f121525a3cf024b7507569
 //NumPy reason failure
 _Python3_NumPy_REASON_FAILURE:INTERNAL=

@@ -37,7 +37,7 @@
 static const char *TAG = "MLDSA_BENCH";
 
 #define WIFI_SSID   "WIFI"
-#define WIFI_PASS   "PASS"
+#define WIFI_PASS   "WIFI_PASS"
 
 #define N_ITERS     30
 #define WARMUP      0
